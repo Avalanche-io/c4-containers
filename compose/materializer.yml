@@ -8,7 +8,9 @@
 # folder, as it does every relative path here, so ./output is the
 # output/ folder beside this file.
 #
-# The target directory will be reconciled to match the manifest.
+# The target directory will be reconciled to match the manifest:
+# anything else in ./output is removed, scanner.yml's manifest.c4m
+# included, so copy that c4m elsewhere before naming it here.
 # Content is pulled from the store: the c4store volume, which
 # scanner.yml fills when both run from this folder. Missing content
 # causes failure before any changes are made.

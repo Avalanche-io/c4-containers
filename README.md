@@ -6,7 +6,7 @@ Container images and deployment examples for the [C4](https://github.com/Avalanc
 
 ### `ghcr.io/avalanche-io/c4` — Minimal CLI
 
-Scratch-based image with just the static c4 binary (~3MB), TLS certificates, and timezone data. Works with local storage or S3-compatible object stores.
+Scratch-based image with just the static c4 binary (~7MB), TLS certificates, and timezone data. Works with local storage or S3-compatible object stores.
 
 ```bash
 # Identify a directory
@@ -84,7 +84,7 @@ Full workflow: scan a directory, store content to S3, ship the c4m file, materia
 C4_MANIFEST=$PWD/target.c4m docker compose -f compose/materializer.yml up
 ```
 
-`C4_MANIFEST` names the c4m file; a relative path is taken from `compose/`. The result lands in `compose/output/`, from the content the scanner stored in the `c4store` volume.
+`C4_MANIFEST` names the c4m file; a relative path is taken from `compose/`. The result lands in `compose/output/`, from the content the scanner stored in the `c4store` volume. `compose/output/` is made equal to the c4m: anything else there is removed, the scanner's `manifest.c4m` included (the prior state is stored in the `c4store` volume, and the run prints the `c4 patch -r` command that restores it). Copy the scanner's c4m out of `compose/output/` before naming it here.
 
 ## Kubernetes Examples
 
