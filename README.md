@@ -86,6 +86,8 @@ C4_MANIFEST=$PWD/target.c4m docker compose -f compose/materializer.yml up
 
 `C4_MANIFEST` names the c4m file; a relative path is taken from `compose/`. The result lands in `compose/output/`, from the content the scanner stored in the `c4store` volume. `compose/output/` is made equal to the c4m: anything else there is removed, the scanner's `manifest.c4m` included (the prior state is stored in the `c4store` volume, and the run prints the `c4 patch -r` command that restores it). Copy the scanner's c4m out of `compose/output/` before naming it here.
 
+The files a run removes are kept only in the `c4store` volume, so `docker compose -f compose/materializer.yml down -v` deletes those kept copies with it. Get back what you need first: the whole prior state with the revert line the run printed (`C4_MANIFEST=$PWD/target.c4m docker compose -f compose/materializer.yml run --rm materialize patch -r <ID> /output/`), or one file by its C4 ID (`… run --rm materialize cat <C4 ID> > file`).
+
 ## Kubernetes Examples
 
 ### Render Pipeline (`k8s/render-pipeline.yaml`)
