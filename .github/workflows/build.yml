@@ -10,6 +10,42 @@ on:
 env:
   REGISTRY: ghcr.io
   C4_VERSION: "v1.0.27"
+  # The BuildKit image the docker-container builder runs, pinned by digest
+  # (see the note below).
+  BUILDKIT_IMAGE: public.ecr.aws/vend/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+# Docker Hub limits anonymous pulls per address, and a runner's address is
+# shared. Over the limit it answers 429: the log reads "failed to fetch
+# oauth token: unexpected status from POST request to
+# https://auth.docker.io/token: 429 Too Many Requests", and the daemon may
+# word the next refusal "authentication required - incorrect username or
+# password". Its anonymous limit is 100 pulls per address per six hours,
+# so no backoff on a shared runner waits it out. These jobs log in to
+# nothing, so they pull nothing from Docker Hub:
+#   - the Dockerfiles' base images come from Docker's own publication of its
+#     official images on ECR Public, public.ecr.aws/docker/library/NAME,
+#     pinned by the digest of the multi-platform index Docker Hub serves for
+#     the same tag, so each platform resolves through it;
+#   - the builder's BuildKit image comes from ECR Public's mirror of
+#     moby/buildkit (BUILDKIT_IMAGE above), pinned by the digest Docker Hub
+#     serves for buildx-stable-1, so its bytes are Docker Hub's. moby
+#     publishes it only on Docker Hub; "vend" is a third-party mirror
+#     account, and since the pin is a digest, an image it drops or changes
+#     fails the build loudly, never a silent substitute.
+# Every job checks its pins first (.github/check-pins.sh, HEAD requests
+# only, which Docker Hub does not count as pulls): it fails when ECR Public
+# or Docker Hub does not serve a pinned digest, and warns when a newer image
+# is published for a tag, which is when to bump. The pulls are still tried with backoff, and the
+# Buildx setup and the build up to three times, since ECR Public throttles
+# bursts too. No credential is added.
+#
+# To bump a pin, run the check on the pin as it stands; it prints the digest
+# Docker Hub and ECR Public serve for the tag today, with no docker and no
+# login (curl and python3 only):
+#   .github/check-pins.sh public.ecr.aws/docker/library/golang:1.24-alpine@sha256:<the pin>
+# Write the "Docker Hub's 1.24-alpine today" digest after the tag in the FROM
+# line (or in BUILDKIT_IMAGE), and run it again: it passes without a warning
+# when both serve that digest and it is the tag's today.
 
 jobs:
   build-c4:
@@ -21,8 +57,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the pinned images against Docker Hub
+        shell: bash
+        run: |
+          mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4/Dockerfile)
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+
+      # The docker-container builder is kept, as before: the driver decides
+      # what is published (its default attestations). It runs the pinned
+      # BuildKit image and fetches the pinned base images itself.
+      - name: Pull the pinned BuildKit image, waiting out a rate limit
+        shell: bash
+        run: |
+          img=$BUILDKIT_IMAGE
+          for try in 1 2 3 4 5; do
+            if docker pull -q "$img"; then echo "pulled $img on try $try"; break; fi
+            if [ "$try" = 5 ]; then echo "::error::could not pull $img after 5 tries"; exit 1; fi
+            wait=$((try * 20)); echo "::warning::pull of $img failed on try $try; waiting ${wait}s"; sleep "$wait"
+          done
+          docker image inspect --format 'present in the daemon: {{.Id}}' "$BUILDKIT_IMAGE"
+
       - name: Set up Docker Buildx
+        id: buildx1
+        continue-on-error: true
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup
+        if: steps.buildx1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Set up Docker Buildx (retry 1)
+        id: buildx2
+        if: steps.buildx1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup again
+        if: steps.buildx2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Set up Docker Buildx (retry 2)
+        if: steps.buildx2.outcome == 'failure'
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Which BuildKit image the builder runs
+        shell: bash
+        run: |
+          docker image inspect --format 'daemon: {{.Id}} ($BUILDKIT_IMAGE)' "$BUILDKIT_IMAGE"
+          docker ps --filter name=buildx_buildkit --format 'builder container {{.Names}} runs {{.Image}}'
+          for c in $(docker ps -q --filter name=buildx_buildkit); do docker inspect --format 'builder image id {{.Image}}' "$c"; done
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -33,6 +122,44 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push c4
+        id: build1
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+          platforms: linux/amd64,linux/arm64
+
+      - name: Wait before retrying the build
+        if: steps.build1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Build and push c4 (retry 1)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+          platforms: linux/amd64,linux/arm64
+
+      - name: Wait before retrying the build again
+        if: steps.build2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Build and push c4 (retry 2)
+        if: steps.build2.outcome == 'failure'
         uses: docker/build-push-action@v5
         with:
           context: c4
@@ -53,8 +180,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the pinned images against Docker Hub
+        shell: bash
+        run: |
+          mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4-pipeline/Dockerfile)
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+
+      # The docker-container builder is kept, as before: the driver decides
+      # what is published (its default attestations). It runs the pinned
+      # BuildKit image and fetches the pinned base images itself.
+      - name: Pull the pinned BuildKit image, waiting out a rate limit
+        shell: bash
+        run: |
+          img=$BUILDKIT_IMAGE
+          for try in 1 2 3 4 5; do
+            if docker pull -q "$img"; then echo "pulled $img on try $try"; break; fi
+            if [ "$try" = 5 ]; then echo "::error::could not pull $img after 5 tries"; exit 1; fi
+            wait=$((try * 20)); echo "::warning::pull of $img failed on try $try; waiting ${wait}s"; sleep "$wait"
+          done
+          docker image inspect --format 'present in the daemon: {{.Id}}' "$BUILDKIT_IMAGE"
+
       - name: Set up Docker Buildx
+        id: buildx1
+        continue-on-error: true
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup
+        if: steps.buildx1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Set up Docker Buildx (retry 1)
+        id: buildx2
+        if: steps.buildx1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup again
+        if: steps.buildx2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Set up Docker Buildx (retry 2)
+        if: steps.buildx2.outcome == 'failure'
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Which BuildKit image the builder runs
+        shell: bash
+        run: |
+          docker image inspect --format 'daemon: {{.Id}} ($BUILDKIT_IMAGE)' "$BUILDKIT_IMAGE"
+          docker ps --filter name=buildx_buildkit --format 'builder container {{.Names}} runs {{.Image}}'
+          for c in $(docker ps -q --filter name=buildx_buildkit); do docker inspect --format 'builder image id {{.Image}}' "$c"; done
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -65,6 +245,42 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push c4-pipeline
+        id: build1
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4-pipeline
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4-pipeline:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4-pipeline:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+
+      - name: Wait before retrying the build
+        if: steps.build1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Build and push c4-pipeline (retry 1)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4-pipeline
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4-pipeline:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4-pipeline:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+
+      - name: Wait before retrying the build again
+        if: steps.build2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Build and push c4-pipeline (retry 2)
+        if: steps.build2.outcome == 'failure'
         uses: docker/build-push-action@v5
         with:
           context: c4-pipeline
@@ -84,8 +300,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the pinned images against Docker Hub
+        shell: bash
+        run: |
+          mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4-s3worker/Dockerfile)
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+
+      # The docker-container builder is kept, as before: the driver decides
+      # what is published (its default attestations). It runs the pinned
+      # BuildKit image and fetches the pinned base images itself.
+      - name: Pull the pinned BuildKit image, waiting out a rate limit
+        shell: bash
+        run: |
+          img=$BUILDKIT_IMAGE
+          for try in 1 2 3 4 5; do
+            if docker pull -q "$img"; then echo "pulled $img on try $try"; break; fi
+            if [ "$try" = 5 ]; then echo "::error::could not pull $img after 5 tries"; exit 1; fi
+            wait=$((try * 20)); echo "::warning::pull of $img failed on try $try; waiting ${wait}s"; sleep "$wait"
+          done
+          docker image inspect --format 'present in the daemon: {{.Id}}' "$BUILDKIT_IMAGE"
+
       - name: Set up Docker Buildx
+        id: buildx1
+        continue-on-error: true
         uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup
+        if: steps.buildx1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Set up Docker Buildx (retry 1)
+        id: buildx2
+        if: steps.buildx1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Wait before retrying the Buildx setup again
+        if: steps.buildx2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Set up Docker Buildx (retry 2)
+        if: steps.buildx2.outcome == 'failure'
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Which BuildKit image the builder runs
+        shell: bash
+        run: |
+          docker image inspect --format 'daemon: {{.Id}} ($BUILDKIT_IMAGE)' "$BUILDKIT_IMAGE"
+          docker ps --filter name=buildx_buildkit --format 'builder container {{.Names}} runs {{.Image}}'
+          for c in $(docker ps -q --filter name=buildx_buildkit); do docker inspect --format 'builder image id {{.Image}}' "$c"; done
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -96,6 +365,42 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push c4-s3worker
+        id: build1
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4-s3worker
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4-s3worker:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4-s3worker:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+
+      - name: Wait before retrying the build
+        if: steps.build1.outcome == 'failure'
+        run: sleep 60
+
+      - name: Build and push c4-s3worker (retry 1)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: docker/build-push-action@v5
+        with:
+          context: c4-s3worker
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/avalanche-io/c4-s3worker:latest
+            ${{ env.REGISTRY }}/avalanche-io/c4-s3worker:${{ env.C4_VERSION }}
+          build-args: |
+            C4_VERSION=${{ env.C4_VERSION }}
+
+      - name: Wait before retrying the build again
+        if: steps.build2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Build and push c4-s3worker (retry 2)
+        if: steps.build2.outcome == 'failure'
         uses: docker/build-push-action@v5
         with:
           context: c4-s3worker

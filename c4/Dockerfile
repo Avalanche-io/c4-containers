@@ -5,7 +5,7 @@
 
 ARG C4_VERSION=v1.0.27
 
-FROM golang:1.24-alpine AS build
+FROM public.ecr.aws/docker/library/golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191 AS build
 ARG C4_VERSION
 RUN apk add --no-cache ca-certificates tzdata git
 WORKDIR /src
