@@ -34,8 +34,8 @@ env:
 #     fails the build loudly, never a silent substitute.
 # Every job checks its pins first (.github/check-pins.sh, HEAD requests
 # only, which Docker Hub does not count as pulls): it fails when ECR Public
-# or Docker Hub does not serve a pinned digest, and warns when a newer image
-# is published for a tag. The pulls are still tried with backoff, and the
+# or Docker Hub does not serve a pinned digest, and warns when one of them
+# could not be asked or a newer image is published for a tag. The pulls are still tried with backoff, and the
 # Buildx setup and the build up to three times, since ECR Public throttles
 # bursts too. No credential is added.
 #
@@ -57,7 +57,8 @@ jobs:
         shell: bash
         run: |
           mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4/Dockerfile)
-          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+          # 2: a registry could not be asked, which it has warned of; go on.
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}" || [ $? = 2 ]
 
       # The docker-container builder is kept, as before: the driver decides
       # what is published (its default attestations). It runs the pinned
@@ -180,7 +181,8 @@ jobs:
         shell: bash
         run: |
           mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4-pipeline/Dockerfile)
-          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+          # 2: a registry could not be asked, which it has warned of; go on.
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}" || [ $? = 2 ]
 
       # The docker-container builder is kept, as before: the driver decides
       # what is published (its default attestations). It runs the pinned
@@ -300,7 +302,8 @@ jobs:
         shell: bash
         run: |
           mapfile -t pins < <(awk '$1 == "FROM" && $2 != "scratch" {print $2}' c4-s3worker/Dockerfile)
-          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}"
+          # 2: a registry could not be asked, which it has warned of; go on.
+          .github/check-pins.sh "$BUILDKIT_IMAGE" "${pins[@]}" || [ $? = 2 ]
 
       # The docker-container builder is kept, as before: the driver decides
       # what is published (its default attestations). It runs the pinned

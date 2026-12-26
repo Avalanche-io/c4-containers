@@ -1,159 +1,284 @@
 #!/usr/bin/env bash
+# check-pins.sh            check every pin in this repository's tracked files
 # check-pins.sh REF...     check these pins
 # check-pins.sh --update   move every pin in this repository to what its tag
 #                          names today, and check the result
 #
-# Each REF is an image pinned by digest on ECR Public, as the Dockerfiles
-# and the workflow name it: public.ecr.aws/docker/library/NAME:TAG@sha256:...
-# (Docker's own publication of its official images) or
-# public.ecr.aws/vend/OWNER/NAME:TAG@sha256:... (a mirror of a Docker Hub
-# image). For each it prints, and checks:
-#   - ECR Public serves the pinned digest (a HEAD by digest answers 200),
-#     or it fails: the build could not pull it;
-#   - Docker Hub serves the pinned digest too, or it fails: the pin would
-#     not be Docker Hub's bytes;
-#   - the digest each serves for TAG today, beside the pin. A pin names fixed
-#     bytes, so a tag that has moved is a warning that a newer image is
-#     published and the pin can be bumped, not a failure.
-# Only HEAD requests are made, which do not count against Docker Hub's pull
-# limit. When Docker Hub refuses (429 on its token or a manifest), that is
-# a warning and the comparison with it is skipped. It exits 1 when a check
-# fails.
+# A pin is an image named by tag and digest, [REGISTRY/]REPO:TAG@sha256:...,
+# on any registry that answers the standard registry API (Docker Hub when no
+# registry is named, ECR Public, gcr.io, registry.k8s.io, cgr.dev, ...). The
+# tag says which tag the pin follows; the digest names the bytes. For each it
+# prints, and checks:
+#   - the registry serves the pinned digest (a HEAD by digest answers 200
+#     with that digest), or it fails: a build could not pull it;
+#   - the digest the tag names there today, beside the pin. A pin names
+#     fixed bytes, so a tag that has moved is a warning that a newer image
+#     is published and the pin can be moved, not a failure;
+#   - for Docker's official images and Docker Hub mirrors on ECR Public
+#     (public.ecr.aws/docker/library/NAME, public.ecr.aws/vend/OWNER/NAME),
+#     also that Docker Hub serves the pin, or it fails: the pin would not be
+#     Docker Hub's bytes.
+# Only HEAD requests are made, anonymously (a registry that asks for a token
+# is asked for an anonymous pull token, as its 401 says), and redirects are
+# followed.
 #
-# --update is a release step. It finds the pins in every tracked file, asks
-# Docker Hub what each tag names today, and prints each pin old and new. It
-# moves a pin only to a digest ECR Public serves too; one ECR Public does
-# not have yet stays, and is named. All the new digests are found before
-# anything is written, so a registry that cannot be asked leaves every file
-# as it was, exit 1. With nothing to move it writes nothing. It moves the
-# digest of the tag as written: a newer Go or Alpine is a new tag, edited by
-# hand, after which --update pins it.
-# It needs curl, python3 and git: no docker, no login.
-set -u
-accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
-fail=0
+# A registry that answers no and one that could not be asked are told apart.
+# It answered no when it gave a 404, a 403, another digest, or a 401 with no
+# way to an anonymous token: the pin is wrong, an error. It could not be
+# asked when it gave no answer, a 429 after the retries, a 5xx, or its token
+# service refused: a warning, and that check was not made on this run.
+# Exit: 1 when a pin is wrong; else 2 when a registry could not be asked;
+# else 0. A CI run can pass on 2; a release needs 0.
+#
+# --update is a release step. It finds the pins in the tracked files (not in
+# tests, test data or Markdown), asks each tag's registry what the tag
+# names today, and prints each pin old and new. A mirrored official image
+# moves to what Docker Hub's tag names, and only once ECR Public serves that
+# digest too; one ECR Public does not have yet stays, and is named. All the
+# new digests are found before anything is written, so a registry that
+# cannot be asked leaves every file as it was, exit 1. With nothing to move
+# it writes nothing. It moves the digest of the tag as written: a newer
+# release of an image is a new tag, edited by hand, after which --update
+# pins it.
+# It needs python3 and git: no docker, no login.
+exec python3 -I - "$@" <<'PY'
+import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
-# token REGISTRY REPO: an anonymous pull token, or nothing (with the HTTP
-# status on stderr) when the registry refuses.
-token() {
-  local url
-  case $1 in
-    hub) url="https://auth.docker.io/token?service=registry.docker.io&scope=repository:$2:pull" ;;
-    ecr) url="https://public.ecr.aws/token/?scope=repository:$2:pull" ;;
-  esac
-  local body code
-  body=$(curl -sS -w '\n%{http_code}' "$url") || return 1
-  code=${body##*$'\n'}
-  if [ "$code" != 200 ]; then echo "token HTTP $code" >&2; return 1; fi
-  printf '%s' "${body%$'\n'*}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
-}
+ACCEPT = ",".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+HUB = "registry-1.docker.io"
+# A pin as it is written in a file: not preceded by a name character, so a
+# longer name is never cut into one.
+FORM = r"(?<![A-Za-z0-9._/:-])(?:[a-z0-9.-]+(?::[0-9]+)?/)?[a-z0-9._-]+(?:/[a-z0-9._-]+)*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}"
+WHERE = [".", ":!*_test.go", ":!**/testdata/**", ":!*.md"]
 
-# head HOST REPO REF TOKEN: "<status> <digest>" for a manifest HEAD, with a
-# few patient retries on 429 (ECR Public throttles bursts too).
-head_ref() {
-  local out code dig try
-  for try in 1 2 3 4 5; do
-    out=$(curl -sS -o /dev/null -D - -I -H "Authorization: Bearer $4" -H "Accept: $accept" "https://$1/v2/$2/manifests/$3" | tr -d '\r')
-    code=$(printf '%s\n' "$out" | awk 'NR==1{print $2}')
-    dig=$(printf '%s\n' "$out" | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
-    [ "$code" = 429 ] || break
-    sleep $((try * 5))
-  done
-  echo "$code $dig"
-}
 
-# parse REF: sets name, pin, ecr_repo, tag and hub_repo, or fails.
-parse() {
-  name=${1%@*}; pin=${1#*@}
-  local repo_tag=${name#public.ecr.aws/}
-  ecr_repo=${repo_tag%:*}; tag=${repo_tag##*:}
-  case $ecr_repo in
-    docker/library/*) hub_repo=library/${ecr_repo#docker/library/} ;;
-    vend/*) hub_repo=${ecr_repo#vend/} ;;
-    *) echo "::error::$1: not a pin this script knows how to check"; return 1 ;;
-  esac
-}
+class Unasked(Exception):
+    """A registry that could not be asked: why."""
 
-if [ "${1:-}" = --update ]; then
-  cd "$(git rev-parse --show-toplevel)" || exit 1
-  form='public\.ecr\.aws/(docker/library|vend)/[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}'
-  refs=$(git grep -hoE "$form" | sort -u)
-  [ -n "$refs" ] || { echo "no pins found in the tracked files" >&2; exit 1; }
-  moves=() now=()
-  while read -r ref; do
-    parse "$ref" || exit 1
-    ht=$(token hub "$hub_repo") && et=$(token ecr "$ecr_repo") ||
-      { echo "a registry refused a token for $name; nothing was changed" >&2; exit 1; }
-    read -r c new < <(head_ref registry-1.docker.io "$hub_repo" "$tag" "$ht")
-    if [ "$c" != 200 ] || [ -z "$new" ]; then
-      echo "Docker Hub did not say what $hub_repo:$tag names (HTTP $c); nothing was changed" >&2; exit 1
-    fi
-    echo "$name"
-    echo "  old $pin"
-    if [ "$new" = "$pin" ]; then echo "  new the same"; now+=("$ref"); continue; fi
-    read -r c d < <(head_ref public.ecr.aws "$ecr_repo" "$new" "$et")
-    case $c in
-      200) echo "  new $new"; moves+=("$ref" "$name@$new"); now+=("$name@$new") ;;
-      404) echo "  new $new is not on ECR Public yet; the pin stays"; now+=("$ref") ;;
-      *) echo "ECR Public did not say whether it serves $new (HTTP $c); nothing was changed" >&2; exit 1 ;;
-    esac
-  done <<< "$refs"
-  if [ ${#moves[@]} = 0 ]; then
-    echo "nothing to move"
-  else
-    git grep -lE "$form" | python3 -c '
-import sys
-moves = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-for path in sys.stdin.read().splitlines():
-    with open(path, newline="") as f:
-        old = f.read()
-    new = old
-    for a, b in moves.items():
-        new = new.replace(a, b)
-    if new != old:
-        with open(path, "w", newline="") as f:
-            f.write(new)
-        print("rewrote", path)
-' "${moves[@]}" || exit 1
-  fi
-  echo
-  set -- "${now[@]}"
-fi
 
-for ref in "$@"; do
-  parse "$ref" || { fail=1; continue; }
-  echo "== $ecr_repo:$tag pinned at $pin (Docker Hub: $hub_repo:$tag)"
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
 
-  if et=$(token ecr "$ecr_repo"); then
-    read -r c d < <(head_ref public.ecr.aws "$ecr_repo" "$pin" "$et")
-    echo "   ECR Public serves the pin:        HTTP $c ${d:-}"
-    [ "$c" = 200 ] && [ "$d" = "$pin" ] || { echo "::error::ECR Public does not serve $ecr_repo@$pin"; fail=1; }
-    read -r c d < <(head_ref public.ecr.aws "$ecr_repo" "$tag" "$et")
-    echo "   ECR Public's $tag today:          HTTP $c ${d:-}"
-    if [ "$c" = 200 ] && [ "$d" != "$pin" ]; then
-      echo "::warning::a newer $ecr_repo:$tag is published on ECR Public: $d; run .github/check-pins.sh --update"
-    fi
-  else
-    echo "::error::ECR Public refused a token for $ecr_repo"; fail=1
-  fi
 
-  if ht=$(token hub "$hub_repo" 2>/tmp/hub-token.err); then
-    read -r c d < <(head_ref registry-1.docker.io "$hub_repo" "$pin" "$ht")
-    echo "   Docker Hub serves the pin:        HTTP $c ${d:-}"
-    if [ "$c" = 429 ]; then
-      echo "::warning::Docker Hub refused (429); the pin was not compared with it on this run"
-    elif [ "$c" != 200 ] || [ "$d" != "$pin" ]; then
-      echo "::error::Docker Hub does not serve $hub_repo@$pin"; fail=1
-    fi
-    read -r c d < <(head_ref registry-1.docker.io "$hub_repo" "$tag" "$ht")
-    echo "   Docker Hub's $tag today:          HTTP $c ${d:-}"
-    if [ "$c" = 200 ] && [ "$d" != "$pin" ]; then
-      echo "::warning::a newer $hub_repo:$tag is published on Docker Hub: $d; run .github/check-pins.sh --update"
-    elif [ "$c" = 429 ]; then
-      echo "::warning::Docker Hub refused (429); the tag was not compared with the pin on this run"
-    fi
-  else
-    echo "::warning::Docker Hub refused a token ($(cat /tmp/hub-token.err)); the pin was not compared with it on this run"
-  fi
-done
-exit $fail
+opener = urllib.request.build_opener(NoRedirect)
+tokens = {}
+
+
+def parse(ref):
+    """(registry, repo, tag, digest) of a pin, or ValueError."""
+    m = re.fullmatch(r"(.+):([A-Za-z0-9._-]+)@(sha256:[0-9a-f]{64})", ref)
+    if not m:
+        raise ValueError(f"{ref}: not a pin (NAME:TAG@sha256:DIGEST)")
+    name, tag, digest = m.groups()
+    first, _, rest = name.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        registry, repo = first, rest
+    else:
+        registry, repo = HUB, name if "/" in name else "library/" + name
+    if registry == "docker.io":
+        registry = HUB
+    return registry, repo, tag, digest
+
+
+def token_for(challenge, repo):
+    """An anonymous pull token from a Bearer challenge, cached; None when the
+    challenge names nowhere to ask for one."""
+    params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+    realm = params.get("realm")
+    if not realm:
+        return None
+    q = {"scope": f"repository:{repo}:pull"}
+    if params.get("service"):
+        q["service"] = params["service"]
+    url = realm + ("&" if "?" in realm else "?") + urllib.parse.urlencode(q)
+    if url in tokens:
+        return tokens[url]
+    try:
+        with opener.open(urllib.request.Request(url), timeout=30) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise Unasked(f"its token service: HTTP {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Unasked(f"its token service: {e}")
+    tok = body.get("token") or body.get("access_token")
+    if not tok:
+        raise Unasked("its token service gave no token")
+    tokens[url] = tok
+    return tok
+
+
+def head(registry, repo, ref):
+    """(status, digest) of a manifest HEAD, following redirects and token
+    challenges, with a few patient retries on 429. Unasked when the registry
+    did not answer the question."""
+    for attempt in range(1, 6):
+        url = f"https://{registry}/v2/{repo}/manifests/{ref}"
+        auth = None
+        for _ in range(8):
+            req = urllib.request.Request(url, method="HEAD", headers={"Accept": ACCEPT})
+            if auth:
+                req.add_header("Authorization", "Bearer " + auth)
+            try:
+                with opener.open(req, timeout=30) as r:
+                    d = r.headers.get("Docker-Content-Digest", "")
+                    if not d:
+                        raise Unasked(f"HTTP {r.status}, with no digest")
+                    return r.status, d
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 303, 307, 308):
+                    nxt = urllib.parse.urljoin(url, e.headers["Location"])
+                    if urllib.parse.urlsplit(nxt).netloc != urllib.parse.urlsplit(url).netloc:
+                        auth = None
+                    url = nxt
+                    continue
+                if e.code == 401 and not auth:
+                    ch = e.headers.get("WWW-Authenticate", "")
+                    if not ch.lower().startswith("bearer"):
+                        return 401, ""
+                    auth = token_for(ch, repo)
+                    if not auth:
+                        return 401, ""
+                    continue
+                if e.code == 429:
+                    break
+                if e.code >= 500:
+                    raise Unasked(f"HTTP {e.code}")
+                return e.code, ""
+            except (urllib.error.URLError, OSError) as e:
+                raise Unasked(f"no answer: {getattr(e, 'reason', e)}")
+        else:
+            raise Unasked("too many redirects")
+        if attempt < 5:
+            time.sleep(attempt * 5)
+    raise Unasked("HTTP 429")
+
+
+def mirrored(registry, repo):
+    """The Docker Hub repository an ECR Public mirror copies, or None."""
+    if registry != "public.ecr.aws":
+        return None
+    if repo.startswith("docker/library/"):
+        return "library/" + repo[len("docker/library/"):]
+    if repo.startswith("vend/"):
+        return repo[len("vend/"):]
+    return None
+
+
+def found():
+    """Every pin in the repository, wherever in it this is run from."""
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if not root:
+        sys.exit("not in a git repository")
+    os.chdir(root)
+    out = subprocess.run(["git", "grep", "-hoP", FORM, "--", *WHERE], capture_output=True, text=True)
+    if out.returncode not in (0, 1):
+        sys.exit(out.stderr.strip())
+    refs = sorted(set(out.stdout.split()))
+    if not refs:
+        sys.exit("no pins found in the tracked files")
+    return refs
+
+
+def check(ref):
+    """Print the checks of one pin. 1 when it is wrong, else 2 when a
+    registry could not be asked, else 0."""
+    try:
+        registry, repo, tag, pin = parse(ref)
+    except ValueError as e:
+        print(f"::error::{e}")
+        return 1
+    print(f"== {registry}/{repo}:{tag} pinned at {pin}")
+    results = [compare(registry, registry, repo, tag, pin)]
+    hub = mirrored(registry, repo)
+    if hub:
+        results.append(compare("Docker Hub", HUB, hub, tag, pin))
+    return 1 if 1 in results else max(results)
+
+
+def compare(who, registry, repo, tag, pin):
+    """Whether registry serves the pin, and what its tag names today."""
+    try:
+        c, d = head(registry, repo, pin)
+    except Unasked as e:
+        print(f"::warning::{who} could not be asked ({e}); {repo}:{tag}@{pin} was not checked there on this run")
+        return 2
+    print(f"   {who} serves the pin:   HTTP {c} {d}")
+    if c != 200 or d != pin:
+        print(f"::error::{who} does not serve {repo}@{pin}")
+        return 1
+    try:
+        c, d = head(registry, repo, tag)
+    except Unasked as e:
+        print(f"::warning::{who} could not be asked ({e}); what {repo}:{tag} names today was not compared on this run")
+        return 2
+    print(f"   {who}'s {tag} today:    HTTP {c} {d}")
+    if c == 200 and d != pin:
+        print(f"::warning::a newer {repo}:{tag} is published on {who}: {d}; run .github/check-pins.sh --update")
+    return 0
+
+
+def update():
+    refs = found()
+    moves, now = {}, []
+    for ref in refs:
+        try:
+            registry, repo, tag, pin = parse(ref)
+            hub = mirrored(registry, repo)
+            src, src_repo = (HUB, hub) if hub else (registry, repo)
+            c, new = head(src, src_repo, tag)
+            if c != 200 or not new:
+                sys.exit(f"{src} did not say what {src_repo}:{tag} names (HTTP {c}); nothing was changed")
+            print(ref.rsplit("@", 1)[0])
+            print(f"  old {pin}")
+            if new == pin:
+                print("  new the same")
+                now.append(ref)
+                continue
+            if hub:
+                c, _ = head(registry, repo, new)
+                if c == 404:
+                    print(f"  new {new} is not on ECR Public yet; the pin stays")
+                    now.append(ref)
+                    continue
+                if c != 200:
+                    sys.exit(f"ECR Public did not say whether it serves {new} (HTTP {c}); nothing was changed")
+            print(f"  new {new}")
+            moved = ref.rsplit("@", 1)[0] + "@" + new
+            moves[ref] = moved
+            now.append(moved)
+        except Unasked as e:
+            sys.exit(f"a registry could not be asked about {ref} ({e}); nothing was changed")
+    if not moves:
+        print("nothing to move")
+    else:
+        files = subprocess.run(["git", "grep", "-lP", FORM, "--", *WHERE], capture_output=True, text=True).stdout.split()
+        for path in files:
+            with open(path, newline="") as f:
+                old = f.read()
+            new = old
+            for a, b in moves.items():
+                new = new.replace(a, b)
+            if new != old:
+                with open(path, "w", newline="") as f:
+                    f.write(new)
+                print("rewrote", path)
+    print()
+    return now
+
+
+args = sys.argv[1:]
+if args[:1] == ["--update"]:
+    refs = update()
+elif args:
+    refs = args
+else:
+    refs = found()
+results = [check(ref) for ref in refs]
+sys.exit(1 if 1 in results else max(results))
+PY

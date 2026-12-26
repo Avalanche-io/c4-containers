@@ -125,7 +125,7 @@ Every image a build pulls is pinned by digest, so the same commit builds from th
 | `alpine:3.21`                   | `c4-pipeline`, `c4-s3worker`  | `public.ecr.aws/docker/library/alpine`, the same                                                             |
 | `moby/buildkit:buildx-stable-1` | CI only, to run the builds    | `public.ecr.aws/vend/moby/buildkit`, a third party's mirror: BuildKit itself is published only on Docker Hub |
 
-Each pin is the digest Docker Hub serves for that tag, so a mirror can drop an image but not substitute another. CI checks every pin before it builds. It fails, naming the pin, when ECR Public or Docker Hub no longer serves it, and warns when the tag has moved to a newer image.
+Each pin is the digest Docker Hub serves for that tag, so a mirror can drop an image but not substitute another. CI checks every pin before it builds. It fails, naming the pin, when ECR Public or Docker Hub no longer serves it. It warns when one of them could not be asked, and when the tag has moved to a newer image.
 
 **Each release moves the pins first,** which is how security updates to the base images arrive:
 
@@ -133,7 +133,7 @@ Each pin is the digest Docker Hub serves for that tag, so a mirror can drop an i
 .github/check-pins.sh --update
 ```
 
-It prints each pin old and new, rewrites the Dockerfiles and the workflow, and checks the result. With nothing newer published it changes nothing. A release that skips it shows as "a newer … is published" warnings on its CI run. It needs `curl`, `python3` and `git`.
+It prints each pin old and new, rewrites the Dockerfiles and the workflow, and checks the result. With nothing newer published it changes nothing. A release that skips it shows as "a newer … is published" warnings on its CI run. It needs `python3` and `git`. With no arguments the script checks every pin in the repository. It exits 1 when a pin is wrong and 2 when a registry could not be asked; a release needs 0.
 
 ## S3-Compatible Stores
 
