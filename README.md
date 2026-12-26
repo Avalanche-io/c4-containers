@@ -115,6 +115,26 @@ docker build --build-arg C4_VERSION=v1.0.28 -t ghcr.io/avalanche-io/c4:v1.0.28 c
 
 ```
 
+### Base images
+
+Every image a build pulls is pinned by digest, so the same commit builds from the same base images each time. None is pulled from Docker Hub, which limits pulls without a login.
+
+| Image                           | Used by                       | Pulled from                                                                                                  |
+| ------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `golang:1.24-alpine`            | all three images, to build c4 | `public.ecr.aws/docker/library/golang`, where Docker publishes its official images                           |
+| `alpine:3.21`                   | `c4-pipeline`, `c4-s3worker`  | `public.ecr.aws/docker/library/alpine`, the same                                                             |
+| `moby/buildkit:buildx-stable-1` | CI only, to run the builds    | `public.ecr.aws/vend/moby/buildkit`, a third party's mirror: BuildKit itself is published only on Docker Hub |
+
+Each pin is the digest Docker Hub serves for that tag, so a mirror can drop an image but not substitute another. CI checks every pin before it builds. It fails, naming the pin, when ECR Public or Docker Hub no longer serves it, and warns when the tag has moved to a newer image.
+
+**Each release moves the pins first,** which is how security updates to the base images arrive:
+
+```bash
+.github/check-pins.sh --update
+```
+
+It prints each pin old and new, rewrites the Dockerfiles and the workflow, and checks the result. With nothing newer published it changes nothing. A release that skips it shows as "a newer … is published" warnings on its CI run. It needs `curl`, `python3` and `git`.
+
 ## S3-Compatible Stores
 
 All images support any S3-compatible object store. The `c4` binary reads
